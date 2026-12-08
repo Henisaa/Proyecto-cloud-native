@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Despliega RutaExpress EP2 (sin frontend) en una VPS Linux: AWS EC2, Azure VM, Google Cloud, DigitalOcean...
 #
-# Todo corre en Docker: clúster RabbitMQ de 2 nodos, Oracle Free, Redis, Mailpit y los microservicios bff, shipments,
-# catalog, notify y rabbit-admin, construidos desde este repo con sus pruebas. El frontend se publica aparte (Vercel).
+# Todo corre en Docker: clúster RabbitMQ de 2 nodos, Kafka (3 brokers + ZooKeeper de 3 nodos), Oracle Free, Redis,
+# Mailpit y los 8 microservicios (bff, shipments, catalog, notify, rabbit-admin, audit, report, kafka-admin),
+# construidos desde este repo con sus pruebas. El frontend (frontend-v2) se publica aparte, en Vercel.
 # Si Git o Docker no están instalados, los instala. Si este script no está dentro de un clon del repo, clona
 # https://github.com/Henisaa/Proyecto-cloud-native en /opt/Proyecto-cloud-native (o lo actualiza) y se ejecuta desde allí.
 #
@@ -11,7 +12,7 @@
 # Para la EC2 también sirve como "user data" (cloud-init lo ejecuta como root al arrancar; el log queda en
 # /var/log/cloud-init-output.log).
 #
-# Requisitos: Linux x86_64 o arm64, 8 GB de RAM recomendados (con menos se crea swap), unos 15 GB libres y salida a
+# Requisitos: Linux x86_64 o arm64, 16 GB de RAM recomendados (con menos se crea swap), unos 15 GB libres y salida a
 # Internet (GitHub, Docker Hub, Maven Central y, con la seguridad activa, login.microsoftonline.com).
 #
 # Uso (si no es root, se vuelve a ejecutar con sudo):
@@ -31,7 +32,7 @@ REPO_URL=https://github.com/Henisaa/Proyecto-cloud-native.git
 REPO_DIR=/opt/Proyecto-cloud-native
 COMPOSE_FILE=infra/vps/compose.yml
 ENV_FILE=infra/vps/.env
-SERVICIOS=(rabbit-admin notify catalog shipments bff)
+SERVICIOS=(rabbit-admin notify catalog shipments bff audit report kafka-admin)
 
 paso() { echo; echo "==> $*"; }
 aviso() { echo "AVISO: $*" >&2; }
@@ -135,10 +136,10 @@ revisar_recursos() {
   swap=$(awk '/SwapTotal/ {print int($2 / 1024)}' /proc/meminfo)
   disco=$(df -Pm . | awk 'NR == 2 {print $4}')
   paso "Recursos: ${ram} MB de RAM, ${swap} MB de swap, ${disco} MB libres en disco"
-  # Oracle (3 GB) + 5 microservicios + 2 nodos RabbitMQ: 8 GB recomendado. Con menos, el swap evita que el kernel
-  # mate a Oracle o a un build por falta de memoria.
-  if [ "$ram" -lt 7000 ] && [ "$swap" -lt 1024 ] && [ ! -e /swapfile ]; then
-    echo "Menos de 8 GB de RAM y sin swap: se crea /swapfile de 4 GB"
+  # Oracle (3 GB) + 8 microservicios + 2 nodos RabbitMQ + 3 brokers Kafka y 3 ZooKeeper: 16 GB recomendado. Con menos,
+  # el swap evita que el kernel mate a Oracle o a un build por falta de memoria.
+  if [ "$ram" -lt 14000 ] && [ "$swap" -lt 1024 ] && [ ! -e /swapfile ]; then
+    echo "Menos de 16 GB de RAM y sin swap: se crea /swapfile de 4 GB"
     if { fallocate -l 4G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=4096 status=none; } \
       && chmod 600 /swapfile && mkswap /swapfile >/dev/null && swapon /swapfile; then
       grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
@@ -147,7 +148,7 @@ revisar_recursos() {
       rm -f /swapfile
     fi
   fi
-  [ "$ram" -ge 3500 ] || aviso "con menos de 4 GB de RAM Oracle y los microservicios difícilmente caben (recomendado: 8 GB)"
+  [ "$ram" -ge 14000 ] || aviso "con menos de 16 GB de RAM la pila completa va justa: puede haber lentitud o fallos de memoria"
   [ "$disco" -ge 15000 ] || aviso "quedan menos de 15 GB libres; las imágenes y los builds ocupan alrededor de 10 GB"
 }
 
@@ -283,9 +284,12 @@ resumen() {
 
    BFF (API para el frontend)      http://$ip:${BFF_PORT:-8080}
    catalog                         http://$ip:${CATALOG_PORT:-8081}
+   audit                           http://$ip:${AUDIT_PORT:-8083}
+   report                          http://$ip:${REPORT_PORT:-8084}
    notify                          http://$ip:${NOTIFY_PORT:-8082}
    shipments                       http://$ip:${SHIPMENTS_PORT:-8085}
    rabbit-admin                    http://$ip:${RABBIT_ADMIN_PORT:-8086}
+   kafka-admin                     http://$ip:${KAFKA_ADMIN_PORT:-8087}
    RabbitMQ Management (nodo 1)    http://$ip:${RABBIT1_UI_PORT:-15672}
    RabbitMQ Management (nodo 2)    http://$ip:${RABBIT2_UI_PORT:-15673}
    Mailpit (correos)               http://$ip:${MAILPIT_PORT:-8025}

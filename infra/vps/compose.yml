@@ -1,7 +1,8 @@
-# Despliegue completo en una sola VPS (Azure VM, AWS EC2 u otra), sin frontend. Lo usa deploy-vps.sh de la raíz:
-#   clúster RabbitMQ de dos nodos, Oracle Free, Redis, Mailpit y los microservicios EP2 construidos desde el repo.
+# Despliegue completo en una sola VPS (AWS EC2, Azure VM u otra), sin frontend (el frontend va en Vercel).
+# Lo usa deploy-vps.sh de la raíz. Incluye los 8 microservicios, Kafka (3 brokers + ZooKeeper de 3 nodos),
+# el clúster RabbitMQ de dos nodos, Oracle Free, Redis y Mailpit.
 # Puertos públicos (http://<ip-de-la-vps>:<puerto>): microservicios, Management UI de cada nodo y Mailpit.
-# Oracle solo en 127.0.0.1 (túnel SSH); Redis y AMQP no se publican.
+# Oracle y AMQP solo en 127.0.0.1 (túnel SSH). Redis y Kafka no se publican: solo los usan los servicios internos.
 # Cada puerto público se cambia con su variable en infra/vps/.env (BFF_PORT, CATALOG_PORT, ...).
 name: rutaexpress-vps
 
@@ -35,6 +36,9 @@ x-rabbit-env: &rabbit-env
   RABBIT_RETRY_INITIAL_MS: ${RABBIT_RETRY_INITIAL_MS:-500}
   RABBIT_DLQ_CONSUMER_ENABLED: ${RABBIT_DLQ_CONSUMER_ENABLED:-true}
 
+x-kafka-bootstrap: &kafka-bootstrap
+  KAFKA_BOOTSTRAP_SERVERS: kafka-1:29092,kafka-2:29092,kafka-3:29092
+
 x-rabbit: &rabbit
   image: rabbitmq:4.4-management
   restart: unless-stopped
@@ -54,6 +58,56 @@ x-rabbit: &rabbit
     retries: 20
     start_period: 30s
 
+# Kafka en modo ZooKeeper (como infra/kafka y compose.yaml de la raíz). Solo listener INTERNAL: los servicios están
+# en la misma red de Docker y no hace falta exponer Kafka fuera.
+x-zookeeper-env: &zookeeper-env
+  ZK_SERVER_HEAP: "256"
+  ZOO_4LW_COMMANDS_WHITELIST: ruok
+  ZOO_SERVERS: server.1=zookeeper-1:2888:3888;2181 server.2=zookeeper-2:2888:3888;2181 server.3=zookeeper-3:2888:3888;2181
+
+x-zookeeper: &zookeeper
+  image: zookeeper:3.9
+  restart: unless-stopped
+  logging: *logging
+  mem_limit: 384m
+  healthcheck:
+    test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/2181 && printf \"ruok\" >&3 && [ \"$$(cat <&3)\" = \"imok\" ]'"]
+    interval: 10s
+    timeout: 5s
+    retries: 30
+
+x-kafka: &kafka
+  image: apache/kafka:3.9.2
+  restart: unless-stopped
+  logging: *logging
+  mem_limit: 768m
+  command: [bash, /opt/rutaexpress/start-zookeeper-mode.sh]
+  healthcheck:
+    test: ["CMD-SHELL", "KAFKA_HEAP_OPTS=\"-Xms64m -Xmx128m\" /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:29092 >/dev/null 2>&1"]
+    interval: 20s
+    timeout: 20s
+    retries: 25
+    start_period: 60s
+
+x-kafka-env: &kafka-env
+  KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+  KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT
+  KAFKA_ZOOKEEPER_CONNECT: zookeeper-1:2181,zookeeper-2:2181,zookeeper-3:2181
+  # Retención de 7 días o 1 GB por partición: el consumidor de audit no debe perder eventos por una caída de horas.
+  KAFKA_LOG_RETENTION_MINUTES: "10080"
+  KAFKA_LOG_RETENTION_BYTES: "1073741824"
+  KAFKA_NUM_IO_THREADS: "8"
+  KAFKA_NUM_NETWORK_THREADS: "8"
+
+x-kafka-depends: &kafka-depends
+  zookeeper-1:
+    condition: service_healthy
+  zookeeper-2:
+    condition: service_healthy
+  zookeeper-3:
+    condition: service_healthy
+
 services:
   # ---------------------------------------------------------------- Clúster RabbitMQ
   rabbit1:
@@ -61,7 +115,7 @@ services:
     hostname: rabbit1
     ports:
       - "${RABBIT1_UI_PORT:-15672}:15672"
-      - "${RABBIT1_AMQP_PORT:-5672}:5672"
+      - "127.0.0.1:${RABBIT1_AMQP_PORT:-5672}:5672"
     volumes:
       - rabbit1:/var/lib/rabbitmq
       - ../mq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
@@ -84,6 +138,76 @@ services:
       rabbit1:
         condition: service_started
 
+  # ---------------------------------------------------------------- Kafka (ZooKeeper de 3 nodos + 3 brokers)
+  zookeeper-1:
+    <<: *zookeeper
+    hostname: zookeeper-1
+    environment:
+      <<: *zookeeper-env
+      ZOO_MY_ID: "1"
+    volumes:
+      - zookeeper-1:/data
+      - zookeeper-1-log:/datalog
+
+  zookeeper-2:
+    <<: *zookeeper
+    hostname: zookeeper-2
+    environment:
+      <<: *zookeeper-env
+      ZOO_MY_ID: "2"
+    volumes:
+      - zookeeper-2:/data
+      - zookeeper-2-log:/datalog
+
+  zookeeper-3:
+    <<: *zookeeper
+    hostname: zookeeper-3
+    environment:
+      <<: *zookeeper-env
+      ZOO_MY_ID: "3"
+    volumes:
+      - zookeeper-3:/data
+      - zookeeper-3-log:/datalog
+
+  kafka-1:
+    <<: *kafka
+    hostname: kafka-1
+    environment:
+      <<: *kafka-env
+      KAFKA_BROKER_ID: "1"
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-1:29092
+    depends_on: *kafka-depends
+    volumes:
+      - kafka-1:/var/lib/kafka/data
+      - ../kafka/start-zookeeper-mode.sh:/opt/rutaexpress/start-zookeeper-mode.sh:ro
+
+  kafka-2:
+    <<: *kafka
+    hostname: kafka-2
+    environment:
+      <<: *kafka-env
+      KAFKA_BROKER_ID: "2"
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-2:29092
+    depends_on: *kafka-depends
+    volumes:
+      - kafka-2:/var/lib/kafka/data
+      - ../kafka/start-zookeeper-mode.sh:/opt/rutaexpress/start-zookeeper-mode.sh:ro
+
+  kafka-3:
+    <<: *kafka
+    hostname: kafka-3
+    environment:
+      <<: *kafka-env
+      KAFKA_BROKER_ID: "3"
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka-3:29092
+    depends_on: *kafka-depends
+    volumes:
+      - kafka-3:/var/lib/kafka/data
+      - ../kafka/start-zookeeper-mode.sh:/opt/rutaexpress/start-zookeeper-mode.sh:ro
+
   # ---------------------------------------------------------------- Datos
   oracle:
     image: gvenzl/oracle-free:23-slim
@@ -97,7 +221,7 @@ services:
       AUDIT_DB_PASSWORD: ${AUDIT_DB_PASSWORD:?defina AUDIT_DB_PASSWORD en infra/vps/.env}
       REPORT_DB_PASSWORD: ${REPORT_DB_PASSWORD:?defina REPORT_DB_PASSWORD en infra/vps/.env}
     ports:
-      - "${ORACLE_PORT:-1521}:1521"
+      - "127.0.0.1:${ORACLE_PORT:-1521}:1521"
     volumes:
       - oracle:/opt/oracle/oradata
       # Crea los usuarios de aplicación en FREEPDB1; solo corre con el volumen vacío (primer arranque).
@@ -115,8 +239,6 @@ services:
     logging: *logging
     mem_limit: 128m
     command: ["redis-server", "--appendonly", "yes", "--maxmemory", "96mb", "--maxmemory-policy", "noeviction"]
-    ports:
-      - "${REDIS_PORT:-6379}:6379"
     volumes:
       - redis:/data
     healthcheck:
@@ -137,7 +259,7 @@ services:
       - "${MAILPIT_PORT:-8025}:8025"
       - "${MAILPIT_SMTP_PORT:-1025}:1025"
 
-  # ---------------------------------------------------------------- Microservicios EP2 (imágenes de deploy-vps.sh)
+  # ---------------------------------------------------------------- Microservicios (imágenes de deploy-vps.sh)
   bff:
     <<: *spring
     image: rutaexpress/ms-rutaexpress-bff:local
@@ -148,6 +270,9 @@ services:
       NOTIFY_SERVICE_URL: http://notify:8082
       SHIPMENTS_SERVICE_URL: http://shipments:8085
       MQ_ADMIN_SERVICE_URL: http://rabbit-admin:8086
+      KAFKA_ADMIN_SERVICE_URL: http://kafka-admin:8087
+      AUDIT_SERVICE_URL: http://audit:8083
+      REPORT_SERVICE_URL: http://report:8084
       # Origen del frontend (Vercel u otro) que llama al BFF directo; vacío si un API Gateway resuelve CORS.
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
     ports:
@@ -157,7 +282,7 @@ services:
     <<: *spring
     image: rutaexpress/ms-rutaexpress-shipments:local
     environment:
-      <<: [*auth, *rabbit-env, *swagger]
+      <<: [*auth, *rabbit-env, *swagger, *kafka-bootstrap]
       PORT: "8085"
       SPRING_PROFILES_ACTIVE: prod
       SPRING_DATASOURCE_URL: ${DB_URL:-jdbc:oracle:thin:@//oracle:1521/FREEPDB1}
@@ -166,7 +291,7 @@ services:
       CATALOGO_ENABLED: "true"
       CATALOG_SERVICE_URL: http://catalog:8081
       NOTIFY_WAREHOUSE_EMAIL: ${NOTIFY_WAREHOUSE_EMAIL:-bodega@rutaexpress.local}
-      KAFKA_ENABLED: "false"
+      KAFKA_ENABLED: "true"
     ports:
       - "${SHIPMENTS_PORT:-8085}:8085"
     depends_on:
@@ -174,24 +299,36 @@ services:
         condition: service_healthy
       rabbit1:
         condition: service_healthy
+      kafka-1:
+        condition: service_healthy
+      kafka-2:
+        condition: service_healthy
+      kafka-3:
+        condition: service_healthy
 
   catalog:
     <<: *spring
     image: rutaexpress/ms-rutaexpress-catalog:local
     environment:
-      <<: [*auth, *rabbit-env, *swagger]
+      <<: [*auth, *rabbit-env, *swagger, *kafka-bootstrap]
       PORT: "8081"
       SPRING_PROFILES_ACTIVE: prod
       SPRING_DATASOURCE_URL: ${DB_URL:-jdbc:oracle:thin:@//oracle:1521/FREEPDB1}
       SPRING_DATASOURCE_USERNAME: ruta_catalog
       SPRING_DATASOURCE_PASSWORD: ${CATALOG_DB_PASSWORD:?defina CATALOG_DB_PASSWORD en infra/vps/.env}
-      KAFKA_ENABLED: "false"
+      KAFKA_ENABLED: "true"
     ports:
       - "${CATALOG_PORT:-8081}:8081"
     depends_on:
       oracle:
         condition: service_healthy
       rabbit1:
+        condition: service_healthy
+      kafka-1:
+        condition: service_healthy
+      kafka-2:
+        condition: service_healthy
+      kafka-3:
         condition: service_healthy
 
   notify:
@@ -234,12 +371,81 @@ services:
       rabbit1:
         condition: service_healthy
 
+  audit:
+    <<: *spring
+    image: rutaexpress/ms-rutaexpress-audit:local
+    environment:
+      <<: [*auth, *swagger, *kafka-bootstrap]
+      PORT: "8083"
+      SPRING_PROFILES_ACTIVE: prod
+      SPRING_DATASOURCE_URL: ${DB_URL:-jdbc:oracle:thin:@//oracle:1521/FREEPDB1}
+      SPRING_DATASOURCE_USERNAME: ruta_audit
+      SPRING_DATASOURCE_PASSWORD: ${AUDIT_DB_PASSWORD:?defina AUDIT_DB_PASSWORD en infra/vps/.env}
+    ports:
+      - "${AUDIT_PORT:-8083}:8083"
+    depends_on:
+      oracle:
+        condition: service_healthy
+      kafka-1:
+        condition: service_healthy
+      kafka-2:
+        condition: service_healthy
+      kafka-3:
+        condition: service_healthy
+
+  report:
+    <<: *spring
+    image: rutaexpress/ms-rutaexpress-report:local
+    environment:
+      <<: [*auth, *swagger, *kafka-bootstrap]
+      PORT: "8084"
+      SPRING_PROFILES_ACTIVE: prod
+      SPRING_DATASOURCE_URL: ${DB_URL:-jdbc:oracle:thin:@//oracle:1521/FREEPDB1}
+      SPRING_DATASOURCE_USERNAME: ruta_report
+      SPRING_DATASOURCE_PASSWORD: ${REPORT_DB_PASSWORD:?defina REPORT_DB_PASSWORD en infra/vps/.env}
+    ports:
+      - "${REPORT_PORT:-8084}:8084"
+    depends_on:
+      oracle:
+        condition: service_healthy
+      kafka-1:
+        condition: service_healthy
+      kafka-2:
+        condition: service_healthy
+      kafka-3:
+        condition: service_healthy
+
+  kafka-admin:
+    <<: *spring
+    image: rutaexpress/ms-rutaexpress-kafka-admin:local
+    environment:
+      <<: [*auth, *swagger, *kafka-bootstrap]
+      PORT: "8087"
+    ports:
+      - "${KAFKA_ADMIN_PORT:-8087}:8087"
+    depends_on:
+      kafka-1:
+        condition: service_healthy
+      kafka-2:
+        condition: service_healthy
+      kafka-3:
+        condition: service_healthy
+
 secrets:
   erlang_cookie:
     file: ../secrets/erlang.cookie
 
 volumes:
-  rabbit1:
-  rabbit2:
-  oracle:
-  redis:
+  rabbit1: {}
+  rabbit2: {}
+  oracle: {}
+  redis: {}
+  zookeeper-1: {}
+  zookeeper-1-log: {}
+  zookeeper-2: {}
+  zookeeper-2-log: {}
+  zookeeper-3: {}
+  zookeeper-3-log: {}
+  kafka-1: {}
+  kafka-2: {}
+  kafka-3: {}
