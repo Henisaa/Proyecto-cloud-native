@@ -1,30 +1,34 @@
 #!/usr/bin/env bash
-# Despliega RutaExpress EP2 (sin frontend) en cualquier VPS Linux: Azure VM, AWS EC2, Google Cloud, DigitalOcean...
+# Despliega RutaExpress EP2 (sin frontend) en una VPS Linux: AWS EC2, Azure VM, Google Cloud, DigitalOcean...
 #
 # Todo corre en Docker: clúster RabbitMQ de 2 nodos, Oracle Free, Redis, Mailpit y los microservicios bff, shipments,
 # catalog, notify y rabbit-admin, construidos desde este repo con sus pruebas. El frontend se publica aparte (Vercel).
-# Si Docker no está instalado, lo instala. Los microservicios quedan accesibles en http://<ip-de-la-vps>:<puerto>.
+# Si Git o Docker no están instalados, los instala. Si este script no está dentro de un clon del repo, clona
+# https://github.com/Henisaa/Proyecto-cloud-native en /opt/Proyecto-cloud-native (o lo actualiza) y se ejecuta desde allí.
+#
+# Instalación completa en una instancia nueva (Ubuntu, Debian, Amazon Linux, RHEL, Rocky...), como root:
+#   curl -fsSL https://raw.githubusercontent.com/Henisaa/Proyecto-cloud-native/main/deploy-vps.sh | sudo bash
+# Para la EC2 también sirve como "user data" (cloud-init lo ejecuta como root al arrancar; el log queda en
+# /var/log/cloud-init-output.log).
 #
 # Requisitos: Linux x86_64 o arm64, 8 GB de RAM recomendados (con menos se crea swap), unos 15 GB libres y salida a
-# Internet (Docker Hub, Maven Central y, con la seguridad activa, login.microsoftonline.com).
+# Internet (GitHub, Docker Hub, Maven Central y, con la seguridad activa, login.microsoftonline.com).
 #
-# Uso, desde la raíz del repo clonado (si no es root, se vuelve a ejecutar con sudo):
-#   bash deploy-vps.sh               instala Docker si falta, genera infra/vps/.env, construye y levanta todo
-#   bash deploy-vps.sh --no-build    levanta sin reconstruir las imágenes
-#   bash deploy-vps.sh --status      estado de los contenedores y del clúster RabbitMQ
-#   bash deploy-vps.sh --logs [svc]  logs en vivo (de todos o de un servicio, por ejemplo bff)
-#   bash deploy-vps.sh --down        detiene todo sin borrar datos
+# Uso (si no es root, se vuelve a ejecutar con sudo):
+#   sudo bash /opt/Proyecto-cloud-native/deploy-vps.sh               instala lo que falte, construye y levanta todo
+#   sudo bash /opt/Proyecto-cloud-native/deploy-vps.sh --no-build    levanta sin reconstruir las imágenes
+#   sudo bash /opt/Proyecto-cloud-native/deploy-vps.sh --status      estado de los contenedores y del clúster RabbitMQ
+#   sudo bash /opt/Proyecto-cloud-native/deploy-vps.sh --logs [svc]  logs en vivo (de todos o de un servicio, por ejemplo bff)
+#   sudo bash /opt/Proyecto-cloud-native/deploy-vps.sh --down        detiene todo sin borrar datos
+#   Para pasar opciones con la instalación por curl: curl -fsSL <url> | sudo bash -s -- --no-build
 #
 # La primera vez se pueden pasar estas variables; quedan guardadas en infra/vps/.env (se edita ahí después):
 #   CORS_ALLOWED_ORIGINS=https://mi-app.vercel.app   origen del frontend que llama al BFF directo
 #   SECURITY_ENABLED=false                           sin validación JWT (todo queda abierto: solo para pruebas)
 set -euo pipefail
 
-if [ "$(id -u)" -ne 0 ]; then
-  exec sudo -E bash "$0" "$@"
-fi
-cd "$(dirname "$(readlink -f "$0")")"
-
+REPO_URL=https://github.com/Henisaa/Proyecto-cloud-native.git
+REPO_DIR=/opt/Proyecto-cloud-native
 COMPOSE_FILE=infra/vps/compose.yml
 ENV_FILE=infra/vps/.env
 SERVICIOS=(rabbit-admin notify catalog shipments bff)
@@ -38,8 +42,10 @@ dc() {
 }
 
 instalar_paquetes() {
+  # DPkg::Lock::Timeout: en una instancia recién arrancada, unattended-upgrades suele tener bloqueado apt un rato.
   if command -v apt-get >/dev/null 2>&1; then
-    apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@"
+    apt-get -o DPkg::Lock::Timeout=300 update -qq \
+      && DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq "$@"
   elif command -v dnf >/dev/null 2>&1; then
     dnf install -y -q "$@"
   elif command -v yum >/dev/null 2>&1; then
@@ -50,6 +56,33 @@ instalar_paquetes() {
     fallo "no se encontró un gestor de paquetes para instalar: $*"
   fi
 }
+
+if [ "$(id -u)" -ne 0 ]; then
+  [ -f "$0" ] || fallo "ejecute el script como root: curl -fsSL <url> | sudo bash"
+  exec sudo -E bash "$0" "$@"
+fi
+
+# Fuera de un clon del repo (descarga suelta o curl | bash): instala git, clona el repo o lo actualiza, y ejecuta la
+# copia del repo. Si el script ya está dentro de un clon, se usa ese mismo clon.
+ORIGEN=""
+if [ -f "$0" ]; then ORIGEN=$(dirname "$(readlink -f "$0")"); fi
+if [ -z "$ORIGEN" ] || [ ! -f "$ORIGEN/$COMPOSE_FILE" ]; then
+  export GIT_TERMINAL_PROMPT=0
+  if ! command -v git >/dev/null 2>&1; then
+    paso "Instalando git"
+    instalar_paquetes git
+  fi
+  if [ -d "$REPO_DIR/.git" ]; then
+    paso "Actualizando $REPO_DIR desde $REPO_URL"
+    git -C "$REPO_DIR" pull --ff-only || aviso "no se pudo actualizar $REPO_DIR; se usa la copia que ya hay"
+  else
+    paso "Clonando $REPO_URL en $REPO_DIR"
+    git clone "$REPO_URL" "$REPO_DIR" \
+      || fallo "no se pudo clonar $REPO_URL (revise la salida a Internet y que el repositorio sea público)"
+  fi
+  exec bash "$REPO_DIR/deploy-vps.sh" "$@"
+fi
+cd "$ORIGEN"
 
 asegurar_docker() {
   if ! command -v docker >/dev/null 2>&1; then
@@ -260,6 +293,7 @@ resumen() {
    Salud de cada servicio:         http://$ip:<puerto>/actuator/health
    Usuario de RabbitMQ y Mailpit:  ${RABBITMQ_USERNAME:-} (clave en $ENV_FILE)
    Seguridad JWT (Entra ID):       SECURITY_ENABLED=${SECURITY_ENABLED:-true}
+   Código y scripts:               $ORIGEN
 
  Pendiente fuera de la VPS:
    - Abrir esos puertos TCP en el firewall de la nube (Security Group en AWS, NSG en Azure).
