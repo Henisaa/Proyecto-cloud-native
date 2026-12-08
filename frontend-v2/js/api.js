@@ -75,7 +75,10 @@
   window.RX = {
     ApiError: ApiError,
     get: function (ruta, query) { return peticion('GET', ruta, { query: query }); },
-    post: function (ruta, cuerpo, query) { return peticion('POST', ruta, { cuerpo: cuerpo === undefined ? {} : cuerpo, query: query }); },
+    post: function (ruta, cuerpo, query, opciones) {
+      var opts = Object.assign({ cuerpo: cuerpo === undefined ? {} : cuerpo, query: query }, opciones || {});
+      return peticion('POST', ruta, opts);
+    },
     put: function (ruta, cuerpo) { return peticion('PUT', ruta, { cuerpo: cuerpo }); },
     del: function (ruta, query) { return peticion('DELETE', ruta, { query: query }); },
   };
