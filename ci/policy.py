@@ -12,7 +12,7 @@ assert 'cancel-in-progress: true' not in workflow, 'Every push must finish its v
 for path in Path('.').glob('**/*'):
     if any(part in {'node_modules', 'build', 'work', '.git', '.gradle'} for part in path.parts):
         continue
-    if path.is_file() and (path.name.endswith('.spec.ts') or path.name.endswith('Tests.kt')):
+    if path.is_file() and (path.name.endswith('.spec.ts') or path.name.endswith('Tests.kt') or path.name.endswith('Tests.java')):
         text = path.read_text(encoding='utf-8')
         assert not re.search(r'\b(?:test|describe|it)\.(?:only|skip|fixme)\s*\(', text), f'Focused/skipped test: {path}'
         assert '@Disabled' not in text, f'Disabled test: {path}'
