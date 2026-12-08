@@ -48,6 +48,8 @@ x-kafka-env: &kafka-env
   KAFKA_LOG_RETENTION_MINUTES: ${KAFKA_LOG_RETENTION_MINUTES:-5}
   KAFKA_LOG_RETENTION_BYTES: ${KAFKA_LOG_RETENTION_BYTES:-52428800}
   KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS: ${KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS:-60000}
+  KAFKA_NUM_NETWORK_THREADS: ${KAFKA_NUM_NETWORK_THREADS:-8}
+  KAFKA_NUM_IO_THREADS: ${KAFKA_NUM_IO_THREADS:-8}
 
 x-zk-servers: &zk-servers "server.1=zookeeper-1:2888:3888;2181 server.2=zookeeper-2:2888:3888;2181 server.3=zookeeper-3:2888:3888;2181"
 
@@ -128,7 +130,14 @@ services:
     environment:
       KAFKA_CLUSTERS_0_NAME: rutaexpress
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka-1:29092,kafka-2:29092,kafka-3:29092
-    depends_on: [kafka-1, kafka-2, kafka-3]
+      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper-1:2181,zookeeper-2:2181,zookeeper-3:2181
+    depends_on:
+      kafka-1:
+        condition: service_healthy
+      kafka-2:
+        condition: service_healthy
+      kafka-3:
+        condition: service_healthy
 
 volumes:
   zookeeper-1:

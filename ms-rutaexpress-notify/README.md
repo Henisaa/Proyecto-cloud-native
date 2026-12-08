@@ -1,37 +1,77 @@
-ms-rutaexpress-notify
-Notificaciones email, push y PDF
+# ms-rutaexpress-notify
 
-Funcionamiento
-No tiene base relacional ni API pública de negocio. Consume `q.rutaexpress.notification`, enlazada a `ex.rutaexpress.events` con `notification.#`. Procesa `notification.email.send`, `notification.warehouse.ticket` y `notification.label.generate`. Los mensajes incluyen type, eventId, timestamp, traceId, correlationId y payload. Redis reclama eventId antes de ejecutar la acción, lo libera ante error y conserva eventos completados durante siete días. Email usa SMTP; tickets y etiquetas se generan en memoria con OpenPDF y se adjuntan por email. Push Firebase es opcional mediante FIREBASE_CREDENTIALS_PATH. No persiste PDFs temporales.
+Microservicio de notificaciones por correo electrónico, generación de documentos PDF en memoria y notificaciones push opcionales.
 
-El listener confirma manualmente (ACK) después de completar la acción. Los errores no recuperables van directamente a `q.rutaexpress.notification.dlq`; los recuperables usan tres intentos con backoff exponencial y, si persisten, reciben NACK sin requeue hacia la misma DLQ. `DeadLetterRegistro` consume los mensajes fallidos y los registra en logs; `rutaexpress.notify.dlq.messages` cuenta fallos. `RABBIT_PREFETCH` define el QoS (predeterminado 10) y `RABBIT_DLQ_CONSUMER_ENABLED=false` deja mensajes disponibles en la DLQ para inspeccionarlos en Management UI. La idempotencia evita repetir eventos completados, pero una caída después del envío SMTP y antes de marcar Redis puede repetir un email.
+## Cómo funciona
 
-Requisitos
-JDK 21 o superior, JAVA_HOME configurado y acceso a Maven Central. El bytecode generado es Java 21. Se usa Kotlin 2.3.21, Spring Boot 4.1.1, Jackson 3 y Gradle 9.7.1 mediante el wrapper incluido. No se necesita Gradle instalado. En Linux/macOS sustituya .\gradlew.bat por ./gradlew y defina las variables con export.
+- Sin base de datos relacional ni API pública de negocio: opera de forma puramente dirigida por eventos desde RabbitMQ.
+- Consume `q.rutaexpress.notification` (enlazada al exchange `ex.rutaexpress.events` con `notification.#`) procesando `notification.email.send`, `notification.warehouse.ticket` y `notification.label.generate`.
+- Garantiza **idempotencia** en **Redis** reclamando cada `eventId` antes de ejecutar la acción, liberándolo ante fallo recuperable y conservando los eventos completados con expiración automática.
+- Genera etiquetas y tickets en memoria con **OpenPDF** y los adjunta a correos enviados vía SMTP (**Mailpit** en local). Soporta notificaciones push opcionales con **Firebase**.
+- Usa confirmación manual (ACK) tras completar el envío, reintentos acotados con backoff exponencial para fallos recuperables y NACK sin requeue hacia `q.rutaexpress.notification.dlq` para errores definitivos, con registro en logs y métricas (`rutaexpress.notify.dlq.messages`).
 
-Verificación y limpieza
-.\gradlew.bat test bootJar
-.\gradlew.bat clean
-.\gradlew.bat --stop
-Remove-Item -LiteralPath .gradle,.kotlin -Recurse -Force -ErrorAction SilentlyContinue
-No elimine gradle/wrapper: contiene los archivos versionados necesarios para compilar.
+## Endpoints principales
 
-Ejecución local desde la raíz del repositorio
-Antes de arrancar, levante la infraestructura según infra/README.md. Necesita RabbitMQ, Redis en 6379 y SMTP en 1025. Puede levantarlos con docker compose up -d rabbitmq redis mailpit desde esta carpeta; ese compose es una alternativa de nodo único para desarrollo, usa guest/guest, y no debe ejecutarse junto con el stack infra que usa los mismos puertos. Use RABBITMQ_USERNAME=guest y RABBITMQ_PASSWORD=guest para esa alternativa.
+- `GET /actuator/health`: estado de salud y readiness.
+- `GET /actuator/prometheus`: métricas Prometheus (protegido con rol `ADMIN` en modo seguro).
 
+## Tecnologías utilizadas
+
+- Java
+- Spring Boot
+- Spring Security (OAuth / JWT Resource Server)
+- Spring AMQP (RabbitMQ)
+- Spring Data Redis
+- Spring Mail (SMTP)
+- OpenPDF
+- Firebase Admin SDK (opcional)
+- Jackson
+- Spring Boot Actuator, Micrometer y Prometheus
+- Mailpit (entorno local)
+- Gradle Wrapper, JUnit, Mockito y Testcontainers
+- Docker
+
+## Cómo compilar y ejecutar localmente
+
+### Con Docker (desde la raíz del repositorio)
+
+```sh
+# Levantar todo el stack
+docker compose up --build
+
+# O construir solo este microservicio (ejecuta tests dentro del build)
+docker build -t ms-rutaexpress-notify:local ms-rutaexpress-notify
+```
+
+### Con Gradle Wrapper (requiere JDK)
+
+Requiere RabbitMQ, Redis y un servidor SMTP (por ejemplo Mailpit) disponibles.
+
+**Linux / macOS:**
+```sh
 cd ms-rutaexpress-notify
+./gradlew test bootJar
+export SECURITY_ENABLED=false
+export RABBITMQ_USERNAME=ruta_local
+export RABBITMQ_PASSWORD=RutaLocalRabbit2026
+./gradlew bootRun
+```
+
+**Windows (PowerShell):**
+```powershell
+cd ms-rutaexpress-notify
+.\gradlew.bat test bootJar
 $env:SECURITY_ENABLED="false"
-$env:RABBITMQ_USERNAME="rutaexpress"
-$env:RABBITMQ_PASSWORD="rutaexpress-local"
+$env:RABBITMQ_USERNAME="ruta_local"
+$env:RABBITMQ_PASSWORD="RutaLocalRabbit2026"
 .\gradlew.bat bootRun
+```
 
-La aplicación escucha en http://localhost:8082. Salud: /actuator/health. Métricas: /actuator/prometheus.
+Escucha en `http://localhost:8082`. Los correos enviados en local pueden revisarse en Mailpit (`http://localhost:8025`).
 
-Endpoints
-GET /actuator/health
-GET /actuator/prometheus con rol Admin en modo seguro
-Mailpit: http://localhost:8025 para revisar correos y sus adjuntos.
+## Variables de entorno relevantes
 
-Seguridad
-En despliegue seguro, SECURITY_ENABLED=true. Configure AZURE_AD_ISSUER_URI con el tenant corporativo y AZURE_AD_AUDIENCE con el identificador de la API. AZURE_AD_CLIENT_ID es el GUID de la API cuando se utiliza el validador automático de Spring. Se valida firma, issuer, audiencia y vigencia. Roles reconocidos: Admin, Despachador, Cliente y Auditor. Operador del dominio y Cliente del dominio se normalizan a Despachador y Cliente.
-La desactivación de seguridad se utiliza solamente en desarrollo local. No despliegue ese modo detrás de un Gateway público.
+- Seguridad: `SECURITY_ENABLED`, `AZURE_AD_ISSUER_URI`, `AZURE_AD_AUDIENCE`, `AZURE_AD_CLIENT_ID`.
+- RabbitMQ: `RABBITMQ_ADDRESSES`, `RABBITMQ_USERNAME`, `RABBITMQ_PASSWORD`, `RABBIT_PREFETCH`, `RABBIT_RETRY_MAX_ATTEMPTS`, `RABBIT_RETRY_INITIAL_MS`, `RABBIT_DLQ_CONSUMER_ENABLED`.
+- Redis y correo: `REDIS_HOST`, `MAIL_HOST`, `MAIL_PORT`, `NOTIFY_FROM`, `FIREBASE_CREDENTIALS_PATH`.
+- Servidor: `PORT`.
