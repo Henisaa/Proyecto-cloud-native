@@ -1158,7 +1158,7 @@
 
   function ejecutarCargaKafkaPorCantidad(count, btn) {
     return ejecutar(btn, function () {
-      return RX.post('/api/admin/kafka/tuning/load-test', {}, { count: count });
+      return RX.post('/api/admin/kafka/tuning/load-test', {}, { count: count }, { tiempoMs: 180000 });
     }).then(function (r) {
       if (!r.ok) return toast(r.error.message, true);
       if (r.valor) pintarKafkaTuningStatus(r.valor);

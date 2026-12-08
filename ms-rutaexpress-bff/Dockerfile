@@ -14,7 +14,7 @@ RUN --mount=type=cache,id=rutaexpress-gradle,target=/root/.gradle,sharing=locked
 #    se omiten solas sin Docker; se ejecutan en el job de integración del CI.
 FROM deps AS build
 COPY src ./src
-RUN --mount=type=cache,id=rutaexpress-gradle,target=/root/.gradle,sharing=locked ./gradlew --no-daemon --max-workers=2 -Pkotlin.compiler.execution.strategy=in-process build
+RUN --mount=type=cache,id=rutaexpress-gradle,target=/root/.gradle,sharing=locked ./gradlew --no-daemon --max-workers=2 -Dorg.gradle.jvmargs="-Xmx640m -XX:MaxMetaspaceSize=256m" build
 
 # 3) Reportes de pruebas (opcional): docker build --target reports --output type=local,dest=out .
 FROM scratch AS reports
@@ -35,7 +35,7 @@ RUN useradd --system --uid 10001 app
 # MaxRAMPercentage=65 deja espacio para metaspace, hilos y buffers dentro del límite de memoria del contenedor.
 ENV TZ=UTC \
     PORT=${SERVICE_PORT} \
-    JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=65 -XX:+ExitOnOutOfMemoryError -Dfile.encoding=UTF-8"
+    JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=55 -XX:MaxMetaspaceSize=160m -XX:ReservedCodeCacheSize=64m -Xss512k -XX:+UseStringDeduplication -XX:+ExitOnOutOfMemoryError -Dfile.encoding=UTF-8"
 WORKDIR /app
 COPY --from=build --chown=10001:10001 /app/build/libs/app.jar app.jar
 USER 10001
