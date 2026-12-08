@@ -1,7 +1,6 @@
 plugins {
-    jacoco
-	kotlin("jvm") version "2.3.21"
-	kotlin("plugin.spring") version "2.3.21"
+	java
+	jacoco
 	id("org.springframework.boot") version "4.1.1"
 	id("io.spring.dependency-management") version "1.1.7"
 }
@@ -29,30 +28,20 @@ dependencies {
 	implementation("io.micrometer:micrometer-registry-prometheus")
 	implementation("com.google.firebase:firebase-admin:9.10.0")
 	implementation("com.github.librepdf:openpdf:3.0.5")
-	implementation("tools.jackson.module:jackson-module-kotlin")
-	implementation("org.jetbrains.kotlin:kotlin-reflect")
 
 	testImplementation("org.springframework.boot:spring-boot-starter-test")
 	testImplementation("org.springframework.boot:spring-boot-starter-webmvc-test")
 	testImplementation("org.springframework.boot:spring-boot-starter-security-test")
 	testImplementation("org.springframework.boot:spring-boot-starter-amqp-test")
-	testImplementation("org.mockito.kotlin:mockito-kotlin:6.2.2")
 	testImplementation("org.testcontainers:testcontainers")
 	testImplementation("org.testcontainers:testcontainers-junit-jupiter")
 	testImplementation("org.testcontainers:testcontainers-rabbitmq")
-	testImplementation("org.jetbrains.kotlin:kotlin-test-junit5")
 	testRuntimeOnly("org.junit.platform:junit-platform-launcher")
-}
-
-kotlin {
-	compilerOptions {
-		jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_21)
-		freeCompilerArgs.addAll("-Xjsr305=strict", "-Xannotation-default-target=param-property")
-	}
 }
 
 tasks.withType<JavaCompile> {
 	options.release.set(21)
+	options.compilerArgs.add("-parameters")
 }
 
 tasks.withType<Test> {
