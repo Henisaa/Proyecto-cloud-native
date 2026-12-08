@@ -1,50 +1,72 @@
 # ms-rutaexpress-bff
 
-## Propósito y arquitectura
+Backend for Frontend (BFF) y gateway interno autenticado de RutaExpress.
 
-Entrada segura sin base de datos. Valida JWT y roles, conserva Bearer y agrega datos de servicios internos.
+## Cómo funciona
 
-```mermaid
-flowchart LR
-  Gateway --> BFF
-  BFF --> Microservicios
-```
+- Actúa como único punto de entrada de negocio detrás de Nginx (`frontend-v2`) sin base de datos propia.
+- Valida tokens JWT emitidos por Microsoft Entra ID (firma, *issuer*, *audience* y vigencia), aplica autorización granular por roles (`ADMIN`, `DESPACHADOR`, `CLIENTE`, `AUDITOR`) y reenvía el token `Bearer` hacia los microservicios internos.
+- Agrega bloques independientes para el dashboard, envíos, catálogo, auditoría, reportes y estado de salud de servicios (`/api/bff/status`).
+- Reenvía las operaciones administrativas de RabbitMQ (`/api/admin/mq/*`) y Apache Kafka (`/api/admin/kafka/*`), incluyendo administración de tópicos, consumer groups, Kafka Streams, pruebas de carga (con timeout ampliado dedicado para ráfagas masivas) y manejo/reprocesamiento DLT.
+- Usa caché en memoria con Caffeine para consultas frecuentes y timeouts configurables en los clientes HTTP internos.
 
-## Endpoints y roles
+## Endpoints principales
 
-`/api/bff/auth/me` (autenticado); dashboard y envíos (cuatro roles); catálogo (Admin/Despachador/Cliente); reportes y status (Admin); auditoría (Admin/Auditor); administración de broker (Admin). Detalle de envío incluye transiciones; timeline permite Admin/Despachador/Auditor. Crear: Admin/Despachador/Cliente; cambiar estado y reintentar: Admin/Despachador.
+- `/api/bff/auth/me`: perfil y roles del usuario autenticado.
+- `/api/bff/dashboard`, `/api/bff/status`: resumen operativo y salud de microservicios.
+- `/api/bff/shipments/**`: creación, listado, detalle, cambio de estado, reintento de cupo y auditoría de envíos.
+- `/api/bff/catalog/**`: consulta y administración de servicios, tarifas y capacidades.
+- `/api/bff/audit/**` y `/api/bff/report/**`: auditoría y KPIs.
+- `/api/admin/mq/**` y `/api/admin/kafka/**` (alias `/api/bff/admin/**`): administración de RabbitMQ, Kafka, Kafka Streams, pruebas de carga y DLT (solo `ADMIN`).
 
-En administración Kafka (bajo /api/bff/admin/kafka/* y /api/admin/kafka/*, exclusivo Admin) reenvía consultas de clúster, tópicos, mensajes, lag de grupos, estado y simulación de Kafka Streams (/streams/state, /streams/simulate), pruebas de carga y tuning (/tuning/status, /tuning/load-test, /tuning/init) y manejo de errores en streaming con DLT reprocesable (/errors/state, /errors/simulate, /dlt, /dlt/reprocess).
+## Tecnologías utilizadas
 
-## Mensajes, idempotencia y DLQ
+- Java
+- Spring Boot
+- Spring Security (OAuth / JWT Resource Server)
+- Spring Web (RestClient)
+- Spring Cache y Caffeine
+- Jackson
+- SpringDoc OpenAPI / Swagger UI
+- Spring Boot Actuator, Micrometer y Prometheus
+- Gradle Wrapper, JUnit y Mockito
+- Docker
 
-No produce ni consume RabbitMQ directamente. Solo llama APIs de shipments, catalog y administradores. Los errores de esos servicios conservan código y cuerpo; fallos de conexión se traducen a 503/504.
+## Cómo compilar y ejecutar localmente
 
-## Variables de entorno
-
-Comunes: SECURITY_ENABLED, AZURE_AD_ISSUER_URI, AZURE_AD_AUDIENCE y PORT. En nube SECURITY_ENABLED=true. CATALOG_SERVICE_URL, SHIPMENTS_SERVICE_URL, NOTIFY_SERVICE_URL, AUDIT_SERVICE_URL, REPORT_SERVICE_URL, MQ_ADMIN_SERVICE_URL, KAFKA_ADMIN_SERVICE_URL; rutaexpress.http.connect-timeout-ms y read-timeout-ms.
-
-## Construir y probar con Docker
-
-GitHub Actions ejecuta las pruebas dentro de la construcción. No instalar JDK ni Gradle en el PC.
+### Con Docker (desde la raíz del repositorio)
 
 ```sh
-docker build -t ms-rutaexpress-bff:test ms-rutaexpress-bff
-docker build --target reports --output type=local,dest=reports/ms-rutaexpress-bff ms-rutaexpress-bff
+# Levantar todo el stack
+docker compose up --build
+
+# O construir solo este microservicio (ejecuta tests dentro del build)
+docker build -t ms-rutaexpress-bff:local ms-rutaexpress-bff
 ```
 
-Las pruebas Testcontainers se ejecutan en un job separado del CI con RUN_DOCKER_TESTS=true; los reportes quedan como artefactos. Pruebas omitidas sin broker no certifican integración.
+### Con Gradle Wrapper (requiere JDK)
 
-## Ejecutar con Compose
+**Linux / macOS:**
+```sh
+cd ms-rutaexpress-bff
+./gradlew test bootJar
+export SECURITY_ENABLED=false
+./gradlew bootRun
+```
 
-Configurar infra/.env y ejecutar bash infra/scripts/up.sh en EC2. Ver [infraestructura](../infra/README.md). Las imágenes se descargan de GHCR con etiqueta del commit; no se compila en EC2.
+**Windows (PowerShell):**
+```powershell
+cd ms-rutaexpress-bff
+.\gradlew.bat test bootJar
+$env:SECURITY_ENABLED="false"
+.\gradlew.bat bootRun
+```
 
-## Decisiones de diseño
+Escucha en `http://localhost:8080`.
 
-El dashboard entrega bloques independientes; audit/report apagados no invalidan los demás datos. GET permite un reintento por conexión. Los cambios no se reintentan automáticamente. status solo publica nombres y UP/DOWN, sin URLs internas.
+## Variables de entorno relevantes
 
-La aceptación real en nube y las 14 evidencias de la evaluación se verifican por separado del CI.
-
-## Autores
-
-Equipo RutaExpress (Henisaa/Proyecto-cloud-native).
+- Seguridad: `SECURITY_ENABLED`, `AZURE_AD_ISSUER_URI`, `AZURE_AD_AUDIENCE`, `AZURE_AD_CLIENT_ID`.
+- Servicios internos: `CATALOG_SERVICE_URL`, `SHIPMENTS_SERVICE_URL`, `NOTIFY_SERVICE_URL`, `AUDIT_SERVICE_URL`, `REPORT_SERVICE_URL`, `MQ_ADMIN_SERVICE_URL`, `KAFKA_ADMIN_SERVICE_URL`.
+- Timeouts HTTP: `rutaexpress.http.connect-timeout-ms`, `rutaexpress.http.read-timeout-ms`.
+- Servidor: `PORT`.

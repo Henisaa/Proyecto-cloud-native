@@ -1,39 +1,76 @@
-ms-rutaexpress-report
-Reportería y métricas de envíos
+# ms-rutaexpress-report
 
-Funcionamiento
-Consume shipments.events con el grupo ms-rutaexpress-report-group y mantiene una proyección Oracle por shipmentId. Calcula envíos por hora, lead time desde creación hasta entrega, estados y servicios más usados. Los eventos anteriores al último timestamp no regresan el estado de la proyección (idempotencia temporal). Usa Caffeine para lecturas y permite acceso a Admin.
+Microservicio de reportería, proyecciones analíticas y KPIs operativos de RutaExpress.
 
-Deserializa mensajes con ErrorHandlingDeserializer, valida los campos obligatorios de EnvioEventoKafka mediante JSR-380 (LocalValidatorFactoryBean) y propaga X-Correlation-Id o X-Trace-Id hacia SLF4J MDC mediante RecordInterceptor para logging contextual. Ante fallos transitorios reintenta con DefaultErrorHandler y ExponentialBackOff (1 s, 2 s, 4 s); ante errores no recuperables o tras agotar intentos publica en shipments.events.report.DLT mediante DeadLetterPublishingRecoverer (con productor configurado con batch.size=32768, linger.ms=20 y compression.type=snappy) sin confirmar el offset silenciosamente como éxito.
+## Cómo funciona
 
-Requisitos
-JDK 21 o superior, JAVA_HOME configurado y acceso a Maven Central. El bytecode generado es Java 21. Se usa Kotlin 2.3.21, Spring Boot 4.1.1, Jackson 3 y Gradle 9.7.1 mediante el wrapper incluido. No se necesita Gradle instalado. En Linux/macOS sustituya .\gradlew.bat por ./gradlew y defina las variables con export.
+- Consume eventos de envíos desde Apache Kafka (`shipments.events`) bajo el grupo `ms-rutaexpress-report-group` y mantiene una proyección por `shipmentId` en Oracle Database (o H2 en perfil `local`) gestionada con migraciones Flyway.
+- Garantiza **idempotencia temporal** mediante `last_event_id` y timestamp, evitando que eventos desordenados o repetidos retrocedan el estado de un envío.
+- Calcula indicadores operativos (total de envíos, envíos por hora, tiempo promedio de entrega / *lead time*, distribución por estado y servicios más demandados) acelerando lecturas con caché **Caffeine**, invalidada automáticamente al actualizar cada snapshot.
+- Deserializa con `ErrorHandlingDeserializer`, valida payloads con Spring Validation y propaga `X-Correlation-Id` / `X-Trace-Id` en SLF4J MDC mediante `RecordInterceptor`.
+- Gestiona fallos transitorios con `DefaultErrorHandler` y `ExponentialBackOff`, y publica fallos no recuperables o agotados en `shipments.events.report.DLT` mediante `DeadLetterPublishingRecoverer`.
 
-Verificación y limpieza
-.\gradlew.bat test bootJar
-.\gradlew.bat clean
-.\gradlew.bat --stop
-Remove-Item -LiteralPath .gradle,.kotlin -Recurse -Force -ErrorAction SilentlyContinue
-No elimine gradle/wrapper: contiene los archivos versionados necesarios para compilar.
+## Endpoints principales
 
-Ejecución local desde la raíz del repositorio
-Antes de arrancar, levante la infraestructura según infra/README.md. El perfil local usa H2 en memoria y no conserva datos tras reiniciar. Kafka debe estar disponible y los tópicos creados. KAFKA_LISTENERS_ENABLED=false permite arrancar solo HTTP sin consumir eventos.
+- `GET /api/report/kpis?range=last24h`: KPIs operativos por rango (`last1h`, `last24h`, `last7d`, `last30d`).
+- `GET /api/report/top-services?range=last7d`: ranking de servicios más demandados.
+- `GET /actuator/health`, `GET /actuator/prometheus`, `/swagger-ui/index.html`.
 
+## Tecnologías utilizadas
+
+- Java
+- Spring Boot
+- Spring Security (OAuth / JWT Resource Server)
+- Spring Data JPA y Hibernate
+- Spring for Apache Kafka
+- Spring Cache y Caffeine
+- Spring Validation
+- Jackson
+- Flyway
+- Oracle Database y H2
+- SpringDoc OpenAPI / Swagger UI
+- Spring Boot Actuator, Micrometer y Prometheus
+- Gradle Wrapper, JUnit, Mockito y Testcontainers
+- Docker
+
+## Cómo compilar y ejecutar localmente
+
+### Con Docker (desde la raíz del repositorio)
+
+```sh
+# Levantar todo el stack
+docker compose up --build
+
+# O construir solo este microservicio (ejecuta tests dentro del build)
+docker build -t ms-rutaexpress-report:local ms-rutaexpress-report
+```
+
+### Con Gradle Wrapper (requiere JDK)
+
+**Linux / macOS:**
+```sh
 cd ms-rutaexpress-report
+./gradlew test bootJar
+export SECURITY_ENABLED=false
+export SPRING_PROFILES_ACTIVE=local
+export KAFKA_LISTENERS_ENABLED=false   # opcional si no hay Kafka levantado
+./gradlew bootRun
+```
+
+**Windows (PowerShell):**
+```powershell
+cd ms-rutaexpress-report
+.\gradlew.bat test bootJar
 $env:SECURITY_ENABLED="false"
 $env:SPRING_PROFILES_ACTIVE="local"
 .\gradlew.bat bootRun
+```
 
-La aplicación escucha en http://localhost:8084. Salud: /actuator/health. Swagger: /swagger-ui/index.html. Métricas: /actuator/prometheus.
+Escucha en `http://localhost:8084`.
 
-Endpoints
-GET /api/report/kpis?range=last24h
-GET /api/report/top-services?range=last7d
-Rangos: last1h, last24h, last7d y last30d.
+## Variables de entorno relevantes
 
-Oracle
-Para Oracle defina SPRING_PROFILES_ACTIVE=prod, SPRING_DATASOURCE_URL, SPRING_DATASOURCE_USERNAME y SPRING_DATASOURCE_PASSWORD antes de bootRun. Use un esquema separado por servicio con permisos de tablas y secuencias. Flyway ejecuta src/main/resources/db/migration. El perfil local H2 es solo para desarrollo.
-
-Seguridad
-En despliegue seguro, SECURITY_ENABLED=true. Configure AZURE_AD_ISSUER_URI con el tenant corporativo y AZURE_AD_AUDIENCE con el identificador de la API. AZURE_AD_CLIENT_ID es el GUID de la API cuando se utiliza el validador automático de Spring. Se valida firma, issuer, audiencia y vigencia. Roles reconocidos: Admin, Despachador, Cliente y Auditor. Operador del dominio y Cliente del dominio se normalizan a Despachador y Cliente.
-La desactivación de seguridad se utiliza solamente en desarrollo local. No despliegue ese modo detrás de un Gateway público.
+- Seguridad: `SECURITY_ENABLED`, `AZURE_AD_ISSUER_URI`, `AZURE_AD_AUDIENCE`, `AZURE_AD_CLIENT_ID`.
+- Base de datos (perfil `prod`): `SPRING_PROFILES_ACTIVE=prod`, `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME`, `SPRING_DATASOURCE_PASSWORD`.
+- Kafka: `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_LISTENERS_ENABLED`.
+- Servidor: `PORT`.
