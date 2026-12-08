@@ -79,7 +79,7 @@
 
   /* Misma matriz que el BFF (plan, §1.3). En modo sin seguridad solo decide lo que se muestra. */
   var PERMISOS = {
-    panel: ['ADMIN', 'DESPACHADOR', 'CLIENTE', 'AUDITOR'],
+    panel: ['ADMIN', 'DESPACHADOR', 'AUDITOR'],
     envios: ['ADMIN', 'DESPACHADOR', 'CLIENTE'],
     crearEnvio: ['ADMIN', 'DESPACHADOR', 'CLIENTE'],
     cambiarEstado: ['ADMIN', 'DESPACHADOR'],
@@ -231,9 +231,12 @@
 
   function mostrarVista(vista) {
     if (!puede(vista)) {
-      toast('Tu rol no tiene acceso a esta sección.', true);
-      if (!puede('panel')) return;
-      vista = 'panel';
+      // Sin hash (primera carga) se abre la primera sección permitida sin avisar; con hash prohibido, sí avisa.
+      var pedidaPorHash = !!location.hash;
+      var permitida = VISTAS.filter(function (v) { return puede(v); })[0];
+      if (pedidaPorHash) toast('Tu rol no tiene acceso a esta sección.', true);
+      if (!permitida) return;
+      vista = permitida;
     }
     limpiarTimers();
     estado.vista = vista;

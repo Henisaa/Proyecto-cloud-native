@@ -90,12 +90,14 @@ test('Auditor boots without requesting operational shipment data', async () => {
 
 test('documented Cliente alias loads only its shipment dashboard', async () => {
   const { calls } = await session(['Cliente del dominio']);
-  assert.deepEqual(calls, ['/api/bff/auth/me', '/api/bff/shipments/summary']);
+  assert.deepEqual(calls, ['/api/bff/auth/me', '/api/bff/shipments', '/api/bff/shipments/summary']);
+  assert.ok(!calls.some(c => c.includes('/report/') || c.includes('/admin/mq/')), 'Cliente must not request Panel indicators');
 });
 
 test('Cliente cannot enter the catalog through a direct hash URL', async () => {
   const { calls } = await session(['CLIENTE'], '#/catalogo');
-  assert.deepEqual(calls, ['/api/bff/auth/me', '/api/bff/shipments/summary']);
+  assert.deepEqual(calls, ['/api/bff/auth/me', '/api/bff/shipments', '/api/bff/shipments/summary']);
+  assert.ok(!calls.some(c => c.includes('/report/') || c.includes('/admin/mq/')), 'Cliente must not request Panel indicators');
 });
 
 test('unknown roles do not fall back to Cliente', async () => {
