@@ -1,48 +1,77 @@
 # ms-rutaexpress-catalog
 
-## Propósito y arquitectura
+Microservicio de catálogo de servicios, tarifas y gestión de capacidad operativa por zona y vehículo.
 
-Catálogo de servicios, tarifas y capacidades por zona/vehículo; persistencia Oracle, Flyway y caché.
+## Cómo funciona
 
-```mermaid
-flowchart LR
-  Gateway --> BFF
-  BFF --> Servicio[ms-rutaexpress-catalog]
-```
+- Persiste servicios de envío, tarifas y capacidades disponibles en Oracle Database (o H2 en perfil `local`) mediante migraciones Flyway, con caché en memoria Caffeine invalidada tras commit.
+- Consume comandos asíncronos desde RabbitMQ (`q.rutaexpress.command` enlazada a `ex.rutaexpress.cmd`): `capacity.reserve` y `capacity.release`.
+- Aplica control de concurrencia optimista (`@Version`) y bloqueos ordenados para evitar sobreasignación de cupos, garantizando idempotencia por `commandId` y unicidad por `shipmentId`.
+- Publica resultados (`catalog.capacity.reserved`, `catalog.capacity.rejected`, `catalog.capacity.released`) en `ex.rutaexpress.events` (RabbitMQ) con confirmación manual (ACK), reintentos acotados y envío a DLQ (`q.rutaexpress.command.dlq`) ante fallos definitivos.
+- Publica eventos de cambios del catálogo en Apache Kafka (`catalog.events`) tras confirmar la transacción, usando productor configurado con compresión Snappy, batching e idempotencia.
 
-## Endpoints y roles
+## Endpoints principales
 
-`/api/catalog/services`: consultas por los roles autorizados del dominio. Edición, capacidades y tarifas según @PreAuthorize de CatalogViewController; escritura administrativa solo Admin. El BFF restringe la vista de capacidades a Admin/Despachador y permite a Cliente solo servicios.
+- `GET /api/catalog/services`: consulta de servicios disponibles.
+- `GET /api/catalog/capacities` y rutas administrativas de creación/edición de servicios, tarifas y capacidades (controladas por roles `ADMIN`, `DESPACHADOR` y `CLIENTE`).
+- `GET /actuator/health`, `GET /actuator/prometheus`, `/swagger-ui/index.html`.
 
-## Mensajes, idempotencia y DLQ
+## Tecnologías utilizadas
 
-Consume q.rutaexpress.command desde ex.rutaexpress.cmd (direct): capacity.reserve/release. Produce catalog.capacity.reserved/rejected/released en ex.rutaexpress.events (topic), con eventId commandId:resultado, y publica eventos de catálogo en Kafka con tuning de productor (batch.size=32768, linger.ms=20, compression.type=snappy, enable.idempotence=true). ACK después del resultado confirmado; errores transitorios reintentan y luego NACK a command.dlq; errores inválidos no reencolan. Reserva única por shipmentId y registro por commandId; liberación usa la línea y paquetes guardados.
+- Java
+- Spring Boot
+- Spring Security (OAuth / JWT Resource Server)
+- Spring Data JPA y Hibernate
+- Spring AMQP (RabbitMQ)
+- Spring for Apache Kafka
+- Spring Cache y Caffeine
+- Spring Validation
+- Jackson
+- Flyway
+- Oracle Database y H2
+- SpringDoc OpenAPI / Swagger UI
+- Spring Boot Actuator, Micrometer y Prometheus
+- Gradle Wrapper, JUnit, Mockito y Testcontainers
+- Docker
 
-## Variables de entorno
+## Cómo compilar y ejecutar localmente
 
-Comunes: SECURITY_ENABLED, AZURE_AD_ISSUER_URI, AZURE_AD_AUDIENCE y PORT. En nube SECURITY_ENABLED=true. SPRING_DATASOURCE_URL/USERNAME/PASSWORD; RABBITMQ_ADDRESSES/USERNAME/PASSWORD; RABBIT_PREFETCH, RABBIT_RETRY_MAX_ATTEMPTS, RABBIT_RETRY_INITIAL_MS, RABBIT_DLQ_CONSUMER_ENABLED; KAFKA_ENABLED, KAFKA_BOOTSTRAP_SERVERS.
-
-## Construir y probar con Docker
-
-GitHub Actions ejecuta las pruebas dentro de la construcción. No instalar JDK ni Gradle en el PC.
+### Con Docker (desde la raíz del repositorio)
 
 ```sh
-docker build -t ms-rutaexpress-catalog:test ms-rutaexpress-catalog
-docker build --target reports --output type=local,dest=reports/ms-rutaexpress-catalog ms-rutaexpress-catalog
+# Levantar todo el stack
+docker compose up --build
+
+# O construir solo este microservicio (ejecuta tests dentro del build)
+docker build -t ms-rutaexpress-catalog:local ms-rutaexpress-catalog
 ```
 
-Las pruebas Testcontainers se ejecutan en un job separado del CI con RUN_DOCKER_TESTS=true; los reportes quedan como artefactos. Pruebas omitidas sin broker no certifican integración.
+### Con Gradle Wrapper (requiere JDK)
 
-## Ejecutar con Compose
+**Linux / macOS:**
+```sh
+cd ms-rutaexpress-catalog
+./gradlew test bootJar
+export SECURITY_ENABLED=false
+export SPRING_PROFILES_ACTIVE=local
+./gradlew bootRun
+```
 
-Configurar infra/.env y ejecutar bash infra/scripts/up.sh en EC2. Ver [infraestructura](../infra/README.md). Las imágenes se descargan de GHCR con etiqueta del commit; no se compila en EC2.
+**Windows (PowerShell):**
+```powershell
+cd ms-rutaexpress-catalog
+.\gradlew.bat test bootJar
+$env:SECURITY_ENABLED="false"
+$env:SPRING_PROFILES_ACTIVE="local"
+.\gradlew.bat bootRun
+```
 
-## Decisiones de diseño
+Escucha en `http://localhost:8081`.
 
-Una reserva nueva usa persist/INSERT para que la clave única revierta al perdedor de una carrera. Bloqueos de candidatas en orden de id; liberación bloquea la reserva. @Version y bloqueo protegen la edición del máximo, que no puede bajar de lo reservado. Caché invalidada tras commit. Tarifas cargadas por lotes, sin producto cartesiano entre colecciones. La capacidad diaria todavía requiere definir su renovación por fecha (P3-07).
+## Variables de entorno relevantes
 
-La aceptación real en nube y las 14 evidencias de la evaluación se verifican por separado del CI.
-
-## Autores
-
-Equipo RutaExpress (Henisaa/Proyecto-cloud-native).
+- Seguridad: `SECURITY_ENABLED`, `AZURE_AD_ISSUER_URI`, `AZURE_AD_AUDIENCE`, `AZURE_AD_CLIENT_ID`.
+- Base de datos: `SPRING_PROFILES_ACTIVE`, `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME`, `SPRING_DATASOURCE_PASSWORD`.
+- RabbitMQ: `RABBITMQ_ADDRESSES`, `RABBITMQ_USERNAME`, `RABBITMQ_PASSWORD`, `RABBIT_PREFETCH`, `RABBIT_RETRY_MAX_ATTEMPTS`, `RABBIT_RETRY_INITIAL_MS`, `RABBIT_DLQ_CONSUMER_ENABLED`.
+- Kafka: `KAFKA_ENABLED`, `KAFKA_BOOTSTRAP_SERVERS`.
+- Servidor: `PORT`.
